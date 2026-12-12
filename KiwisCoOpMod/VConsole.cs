@@ -32,8 +32,11 @@ namespace KiwisCoOpMod
         private TcpClient? client;
         private NetworkStream? stream;
         private bool killed = false;
-        // Filled from the websocket thread while VConsole is down and emptied by Connect: guarded by its own lock (UPGRADE_PLAN.md B2).
+        // Filled from the websocket thread while VConsole is down and emptied by Connect.
         private readonly List<byte[]> commandQueue = new();
+        // Guards stream, client, watcher, killed and commandQueue: the websocket thread writes
+        // while Connect (UI or watcher thread) replaces the stream and flushes the queue (UPGRADE_PLAN.md B2).
+        private readonly object sync = new();
         private StreamWatcher? watcher;
         public VConsole()
         {
@@ -59,34 +62,37 @@ namespace KiwisCoOpMod
             }
             if (!listening)
                 return false;
+            TcpClient newClient;
             try
             {
-                client = new TcpClient("127.0.0.1", Settings.Default.VconsolePort);
+                newClient = new TcpClient("127.0.0.1", Settings.Default.VconsolePort);
             }
             catch (SocketException)
             {
                 // The game closed the port since the check above (e.g. while reconnecting).
                 return false;
             }
-            stream = client.GetStream();
-            watcher = new StreamWatcher(stream);
-            watcher.MessageAvailable += MessageAvailable;
-            watcher.Faulted += Faulted;
-            if (watcher != null)
-                watcher.SetWorking(true);
-            killed = false;
-            WriteWindowFocus(true);
-            if (stream != null)
+            StreamWatcher newWatcher;
+            lock (sync)
             {
-                lock (commandQueue)
+                // Writers wait here, so nothing reaches the new stream before the focus packet
+                // and the queued commands, and nothing is queued after the flush.
+                client = newClient;
+                stream = newClient.GetStream();
+                newWatcher = new StreamWatcher(stream);
+                newWatcher.MessageAvailable += MessageAvailable;
+                newWatcher.Faulted += Faulted;
+                watcher = newWatcher;
+                killed = false;
+                WriteWindowFocus(true);
+                foreach (byte[] command in commandQueue)
                 {
-                    foreach (byte[] command in commandQueue)
-                    {
-                        stream.Write(command);
-                    }
-                    commandQueue.Clear();
+                    stream.Write(command);
                 }
+                commandQueue.Clear();
             }
+            // Outside the lock: a read that fails at once raises Faulted, which takes it.
+            newWatcher.SetWorking(true);
             return true;
         }
 
@@ -126,10 +132,14 @@ namespace KiwisCoOpMod
 
         private void Faulted(object sender, Exception e)
         {
-            // Only the current connection's watcher matters, and not once Disconnect() ran.
-            if (sender != watcher || killed)
-                return;
-            Disconnect();
+            lock (sync)
+            {
+                // Only the current connection's watcher matters, and not once Disconnect() ran.
+                if (sender != watcher || killed)
+                    return;
+                Disconnect();
+            }
+            // Outside the lock: the handler reconnects, and may show a dialog while doing so.
             ConnectionLost?.Invoke(e);
         }
 
@@ -155,47 +165,57 @@ namespace KiwisCoOpMod
 
         public void Disconnect()
         {
-            if(!killed)
+            lock (sync)
             {
-                killed = true;
-                if (stream != null)
-                    stream.Close();
-                if (client != null)
-                    client.Close();
-                if (watcher != null)
-                    watcher.SetWorking(false);
+                if (!killed)
+                {
+                    killed = true;
+                    if (stream != null)
+                        stream.Close();
+                    if (client != null)
+                        client.Close();
+                    if (watcher != null)
+                        watcher.SetWorking(false);
+                }
             }
         }
 
         public void WriteRaw(byte[] data)
         {
-            if (stream != null)
-                stream.Write(data);
+            lock (sync)
+            {
+                if (stream != null && !killed)
+                    stream.Write(data);
+            }
         }
 
         public void WriteWindowFocus(bool focused = true)
         {
-            if (stream != null)
+            byte[] completeData = VConsoleFraming.EncodeWindowFocus(focused, Settings.Default.VconsoleProtocol);
+            lock (sync)
             {
-                byte[] completeData = VConsoleFraming.EncodeWindowFocus(focused, Settings.Default.VconsoleProtocol);
+                if (stream == null)
+                    return;
                 if (!killed)
                     stream.Write(completeData);
                 else
-                    lock (commandQueue)
-                        commandQueue.Add(completeData);
+                    commandQueue.Add(completeData);
             }
         }
         public void WriteCommand(string command, bool urgent = false)
         {
             // Longer commands don't fit in a packet's 16-bit length (B4).
-            if (stream != null && command.Length <= VConsoleFraming.MaxCommandLength)
+            if (command.Length > VConsoleFraming.MaxCommandLength)
+                return;
+            byte[] completeData = VConsoleFraming.EncodeCommand(command, Settings.Default.VconsoleProtocol);
+            lock (sync)
             {
-                byte[] completeData = VConsoleFraming.EncodeCommand(command, Settings.Default.VconsoleProtocol);
+                if (stream == null)
+                    return;
                 if (!killed)
                     stream.Write(completeData);
                 else if (urgent)
-                    lock (commandQueue)
-                        commandQueue.Add(completeData);
+                    commandQueue.Add(completeData);
             }
         }
     }
